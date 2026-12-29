@@ -166,6 +166,7 @@ pub mod referenced_files;
 pub(crate) mod rest_env;
 mod rollback;
 pub(crate) mod row_id_predicate;
+mod row_id_read_index;
 mod row_kind_generator;
 mod row_position_selection;
 mod row_sidecar;
@@ -226,7 +227,7 @@ use crate::Result;
 use arrow_array::RecordBatch;
 pub use audit_log_table::AuditLogTable;
 pub use batch_vector_search_builder::BatchVectorSearchBuilder;
-pub use blob_resolver::{BlobReader, BlobStream, PresignedBlob};
+pub use blob_resolver::{BlobReader, BlobStream, PresignedBlobRequest};
 pub use branch_manager::BranchManager;
 pub use bucket_router::BucketRouter;
 pub use changelog_manager::ChangelogManager;
@@ -287,6 +288,7 @@ pub use postpone_fixed_bucket_write_builder::PostponeFixedBucketWriteBuilder;
 pub(crate) use read_builder::SnapshotRead;
 pub use read_builder::{ReadBuilder, ReadSnapshot};
 pub use rest_env::{RESTEnv, RestTableMetadata};
+pub use row_id_read_index::RowIdReadIndex;
 pub use scan_stats::ScanStats;
 pub use schema_manager::SchemaManager;
 pub use search_scan_split::SearchScanSplit;
@@ -297,7 +299,7 @@ pub use source::{
     merge_row_ranges, DataSplit, DataSplitBuilder, DeletionFile, PartitionBucket, Plan, RowRange,
 };
 pub use stream_table_scan::StreamTableScan;
-pub use table_commit::TableCommit;
+pub use table_commit::{RowIdRewriteGroup, RowIdRewritePlan, TableCommit};
 pub use table_merge_into::{
     evaluate_merge_actions, MergeActionOutput, MergeActions, MergeAssignment, MergeCondition,
     MergeSource, WhenMatched, WhenNotMatched,

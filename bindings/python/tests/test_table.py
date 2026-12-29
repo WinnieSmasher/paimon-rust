@@ -23,7 +23,7 @@ from pathlib import Path
 import pyarrow as pa
 import pytest
 
-from pypaimon_rust import CatalogError, Instant, PaimonCatalog, Table, TableSchema
+from pypaimon_rust import CatalogError, Instant, PaimonCatalog, PartitionEntry, Table, TableSchema
 from pypaimon_rust.datafusion import SQLContext
 
 
@@ -126,7 +126,7 @@ def test_table_from_path_loads_latest_persisted_schema(tmp_path, branch_tables):
         assert table.identifier() == main.identifier()
         assert table.uuid() == main.uuid()
         assert table.latest_snapshot().id() == 2
-        assert table.get_schema(0) is not None
+        assert table.schema_manager().schema(0) is not None
         assert table.latest_snapshot(branch="blue").id() == 1
     with pytest.raises(ValueError, match="No schema found"):
         Table.from_path(str(tmp_path / "missing"))
@@ -631,7 +631,7 @@ def test_table_from_path_reads_typed_options_from_python(branch_tables):
     schema["options"].update({"bucket": -1, "snapshot.ignore-empty-commit": False})
     path.write_text(json.dumps(schema))
     table = Table.from_path(main.location())
-    for stored in (table.schema(), table.get_schema(0)):
+    for stored in (table.schema(), table.schema_manager().schema(0)):
         assert stored.options()["bucket"] == "-1"
         assert stored.options()["snapshot.ignore-empty-commit"] == "false"
 
@@ -649,6 +649,22 @@ def test_branch_identity_and_read(branch_tables):
     assert empty.new_read_builder().new_scan().plan().snapshot_id() is None
 
 
+def test_schema_changes_use_branch_head_and_support_path_tables(branch_tables):
+    from pypaimon_rust import Table
+    main, blue, _ = branch_tables
+    changes = json.dumps([dict(action="setOption", key="custom.key", value="v")])
+    manager = Table.from_path(main.location()).schema_manager()
+    assert manager.commit_changes(changes).options()["custom.key"] == "v"
+    assert manager.list_all_ids() == [0, 1]
+    assert blue.schema_manager().list_all_ids() == [0]
+    manager.copy_with_branch("blue").commit_changes(changes)
+    assert blue.schema_manager().list_all_ids() == [0, 1]
+    assert manager.list_all_ids() == [0, 1]
+    historical = main.copy({"scan.snapshot-id": "1"})
+    with pytest.raises(ValueError, match="historical"):
+        historical.schema_manager().commit_changes(changes)
+
+
 def test_schema_history_uses_the_loaded_branch_cache(branch_tables):
     main, blue, _ = branch_tables
     root = Path(main.location())
@@ -656,21 +672,24 @@ def test_schema_history_uses_the_loaded_branch_cache(branch_tables):
     schema.update(id=3, comment="blue schema")
     version = root / "branch" / "branch-blue" / "schema" / "schema-3"
     version.write_text(json.dumps(schema))
-    assert main.list_schema_ids() == [0]
-    assert main.get_schema(3) is None
-    assert main.list_schema_ids(branch="blue") == [0, 3]
-    assert main.latest_schema(branch="blue").comment() == "blue schema"
-    assert blue.get_schema(3, branch="main") is None
-    assert [json.loads(s.to_json())["id"] for s in blue.list_schemas()] == [0, 3]
-    assert blue.get_schema(3).comment() == "blue schema"
+    assert main.schema_manager().list_all_ids() == [0]
+    assert main.schema_manager().schema(3) is None
+    assert main.schema_manager().copy_with_branch("blue").list_all_ids() == [0, 3]
+    assert main.schema_manager().copy_with_branch("blue").latest().comment() == "blue schema"
+    assert blue.schema_manager().copy_with_branch("main").schema(3) is None
+    assert [json.loads(s.to_json())["id"] for s in blue.schema_manager().list_all()] == [0, 3]
+    assert blue.schema_manager().schema(3).comment() == "blue schema"
     version.unlink()
-    assert blue.get_schema(3).comment() == "blue schema"
-    assert blue.list_schema_ids() == [0]
+    assert blue.schema_manager().schema(3).comment() == "blue schema"
+    assert blue.schema_manager().list_all_ids() == [0]
     version.with_name("schema-4").write_text("{")
+    assert main.schema_manager().copy_with_branch("blue").earliest_creation_time() == blue.schema_manager().earliest_creation_time()
+    assert blue.schema_manager().list_all(limit=0) == []
+    assert [json.loads(s.to_json())["id"] for s in main.schema_manager().copy_with_branch("blue").list_all(limit=1)] == [0]
     with pytest.raises(ValueError, match="parse schema"):
-        blue.get_schema(4)
+        blue.schema_manager().schema(4)
     with pytest.raises(ValueError):
-        blue.list_schema_ids(branch="blue/")
+        blue.schema_manager().copy_with_branch("blue/").list_all_ids()
 
 
 def test_filesystem_uuid_uses_earliest_schema_file_mtime(branch_tables):
@@ -1134,17 +1153,60 @@ def test_consumer_expiry_distinguishes_trailing_spaces(branch_tables):
     assert manager.list_all_ids() == ["job"]
 
 
+def test_filesystem_partition_spec_uses_schema_order(tmp_path):
+    ctx = SQLContext()
+    ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})
+    ctx.sql("CREATE SCHEMA paimon.db")
+    ctx.sql("CREATE TABLE paimon.db.t (id INT, z INT, a INT) PARTITIONED BY (z, a)")
+    ctx.sql("INSERT INTO paimon.db.t VALUES (1, 42, 11), (2, 43, 22)")
+    catalog = PaimonCatalog({"warehouse": str(tmp_path)})
+    rows, token = catalog.list_partitions_paged("db.t", max_results=1)
+    assert token is None
+    table = catalog.get_table("db.t")
+    entries = table.new_read_builder().new_scan().list_partition_entries()
+    assert [entry.spec for entry in entries] == [part.spec for part in rows]
+    assert [list(entry.spec) for entry in entries] == [["z", "a"], ["z", "a"]]
+
+
+def test_partition_entries_follow_scan_snapshot(branch_tables):
+    main, _, empty = branch_tables
+    view = main.copy({"scan.snapshot-id": "1"})
+    part, = view.new_read_builder().new_scan().list_partition_entries()
+    assert isinstance(part, PartitionEntry)
+    assert part.spec == {"dt": "blue"}
+    assert part.record_count == part.file_count == 1
+    assert part.file_size_in_bytes > 0 and part.last_file_creation_time > 0
+    file, = view.new_read_builder().new_scan().plan_files().files()
+    assert part.partition == file.partition
+    assert part.total_buckets == file.total_buckets
+    builder = main.new_read_builder().with_snapshot(main.snapshots_by_id([1])[0])
+    pinned, = builder.new_scan().list_partition_entries()
+    assert pinned.spec == part.spec
+    assert builder.with_snapshot(None).new_scan().list_partition_entries() == []
+    assert empty.new_read_builder().new_scan().list_partition_entries() == []
+
+
+def test_partition_entries_follow_filters_before_limit(branch_tables):
+    main, _, _ = branch_tables
+    builder = main.new_read_builder().with_limit(1)
+    assert len(builder.new_scan().list_partition_entries()) == 2
+    predicate = {"method": "equal", "field": "dt", "literals": ["main"]}
+    entry, = builder.with_partition_filter(predicate).new_scan().list_partition_entries()
+    assert entry.spec == {"dt": "main"}
+    assert builder.with_snapshot(main.snapshots_by_id([1])[0]).new_scan().list_partition_entries() == []
+
+
 def test_catalog_lists_manifest_partitions_through_existing_api(tmp_path, branch_tables):
     catalog = PaimonCatalog({"warehouse": str(tmp_path)})
     rows, token = catalog.list_partitions_paged("bdb.t", max_results=1)
     # Java's filesystem catalog returns every partition in a single page.
     assert token is None
-    assert sorted(p["spec"]["dt"] for p in json.loads(rows)) == ["blue", "main"]
+    assert sorted(p.spec["dt"] for p in rows) == ["blue", "main"]
     rows, token = catalog.list_partitions_paged("bdb.t$branch_blue")
-    part, = json.loads(rows)
-    assert part["spec"] == {"dt": "blue"}
-    assert part["recordCount"] == part["fileCount"] == 1
-    assert part["lastFileCreationTime"] > 0 and "totalBuckets" in part
+    part, = rows
+    assert part.spec == {"dt": "blue"}
+    assert part.record_count == part.file_count == 1
+    assert part.last_file_creation_time > 0 and isinstance(part.total_buckets, int)
 
 
 def test_filesystem_table_branch_operations_use_the_loaded_root(branch_tables):
@@ -1417,3 +1479,37 @@ def test_changelog_manager_uses_branch_and_java_hints(branch_tables):
     (directory / "changelog-2").write_text("{")
     with pytest.raises(ValueError, match="Invalid changelog"):
         logs.list_all()
+
+
+def test_row_ranges_use_selected_snapshot_without_opening_data(tmp_path):
+    ctx = SQLContext()
+    ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})
+    ctx.sql("CREATE SCHEMA paimon.ranges")
+    ctx.sql("""CREATE TABLE paimon.ranges.t (id INT, v INT) WITH (
+        'row-tracking.enabled' = 'true', 'data-evolution.enabled' = 'true')""")
+    table = PaimonCatalog({"warehouse": str(tmp_path)}).get_table("ranges.t")
+    assert table.new_system_read("row_ranges").read().num_rows == 0
+    ctx.sql("INSERT INTO paimon.ranges.t (id, v) VALUES (1, 10), (2, 20)")
+    snapshot = table.latest_snapshot()
+    ctx.sql("INSERT INTO paimon.ranges.t (id, v) VALUES (3, 30)")
+    builder = table.new_batch_write_builder()
+    messages = builder.new_update().with_update_type(["v"]).update_by_arrow_with_row_id(
+        pa.table({"_ROW_ID": [0, 1], "v": pa.array([11, 22], pa.int32())}))
+    builder.new_commit().commit(messages)
+    bucket = Path(table.location()) / "bucket-0"
+    bucket.rename(bucket.with_name("hidden"))
+    read = table.new_system_read("row_ranges")
+    assert read.with_projection(["start_row_id", "end_row_id", "file_count", "snapshot_id"]).read().to_pydict() == {
+        "start_row_id": [0, 2], "end_row_id": [1, 2], "file_count": [2, 1], "snapshot_id": [3, 3]
+    }
+    sql = ctx.sql('SELECT file_count FROM paimon.ranges."t$row_ranges" WHERE start_row_id = 0')
+    assert pa.Table.from_batches(sql).to_pydict() == {"file_count": [2]}
+    before, = table.new_system_read("row_ranges").with_snapshot(snapshot).read().to_pylist()
+    assert before["partition"] == "{}"
+    assert before["file_count"] == 1 and before["file_size_in_bytes"] > 0
+    assert before["snapshot_id"] == 1
+
+
+def test_row_ranges_require_data_evolution(branch_tables):
+    with pytest.raises(ValueError, match="requires a Data Evolution table"):
+        branch_tables[0].new_system_read("row_ranges")

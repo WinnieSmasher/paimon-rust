@@ -18,7 +18,7 @@
 use crate::global_index_result::PyGlobalIndexResult;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use arrow::array::{Array, Int64Array};
 use arrow::datatypes::SchemaRef;
@@ -43,6 +43,7 @@ use pyo3::{PyTraverseError, PyVisit};
 use tokio::sync::Notify;
 
 use crate::error::to_py_err;
+use crate::output_projection::{project_batch, project_schema, projection_columns};
 use crate::predicate::dict_to_table_predicate;
 use crate::snapshot::PySnapshot;
 
@@ -600,8 +601,27 @@ fn parse_incremental_scan_mode(mode: &str, data_evolution: bool) -> PyResult<Inc
 }
 
 impl PyTableScan {
-    fn core_scan(&self) -> PyResult<paimon::table::TableScan<'_>> {
+    fn file_scan(&self) -> PyResult<paimon::table::TableScan<'_>> {
+        if self.incremental_scan.is_some() {
+            return Err(PyValueError::new_err(
+                "file metadata uses table snapshot or incremental-between-timestamp options",
+            ));
+        }
+        self.base_scan()
+    }
+
+    fn base_scan(&self) -> PyResult<paimon::table::TableScan<'_>> {
         let mut scan = self.read_builder()?.new_scan();
+        if let Some((skip_level0, only_read_real_buckets)) = self.file_filters {
+            scan = scan
+                .with_file_filters(skip_level0, only_read_real_buckets)
+                .map_err(to_py_err)?;
+        }
+        Ok(scan)
+    }
+
+    fn core_scan(&self) -> PyResult<paimon::table::TableScan<'_>> {
+        let mut scan = self.base_scan()?;
         if let Some(result) = &self.global_index_result {
             scan = scan
                 .with_global_index_result(result.clone())
@@ -624,11 +644,6 @@ impl PyTableScan {
         }
         if let Some((index, count)) = self.shard {
             scan = scan.with_shard(index, count).map_err(to_py_err)?;
-        }
-        if let Some((skip_level0, only_read_real_buckets)) = self.file_filters {
-            scan = scan
-                .with_file_filters(skip_level0, only_read_real_buckets)
-                .map_err(to_py_err)?;
         }
         Ok(scan)
     }
@@ -1000,24 +1015,32 @@ impl PyTableScan {
 
     /// Return filtered file metadata before split packing or row selection.
     fn plan_files(&self, py: Python<'_>) -> PyResult<PyFileScanPlan> {
-        if self.incremental_scan.is_some() {
-            return Err(PyValueError::new_err(
-                "plan_files uses table snapshot or incremental-between-timestamp options",
-            ));
-        }
         py.detach(|| {
-            runtime().block_on(async {
-                let mut scan = self.read_builder()?.new_scan();
-                if let Some((skip_level0, only_read_real_buckets)) = self.file_filters {
-                    scan = scan
-                        .with_file_filters(skip_level0, only_read_real_buckets)
-                        .map_err(to_py_err)?;
-                }
-                scan.plan_files()
-                    .await
-                    .map(|inner| PyFileScanPlan { inner })
-                    .map_err(to_py_err)
-            })
+            runtime()
+                .block_on(self.file_scan()?.plan_files())
+                .map(|inner| PyFileScanPlan { inner })
+                .map_err(to_py_err)
+        })
+    }
+
+    /// Return one entry per selected partition before projection and LIMIT.
+    fn list_partition_entries(
+        &self,
+        py: Python<'_>,
+    ) -> PyResult<Vec<crate::partition::PyPartitionEntry>> {
+        py.detach(|| {
+            let entries = runtime()
+                .block_on(self.file_scan()?.list_partition_entries())
+                .map_err(to_py_err)?;
+            let partitions =
+                Arc::new(SplitPartitions::new(self.table.schema()).map_err(to_py_err)?);
+            Ok(entries
+                .into_iter()
+                .map(|inner| crate::partition::PyPartitionEntry {
+                    inner,
+                    partitions: Arc::clone(&partitions),
+                })
+                .collect())
         })
     }
 
@@ -1335,7 +1358,7 @@ impl PyTableRead {
 
 #[pyclass(name = "RecordBatchReader", module = "pypaimon_rust")]
 pub struct PyRecordBatchReader {
-    schema: Option<SchemaRef>,
+    schema: OnceLock<SchemaRef>,
     stream: Mutex<Option<BoxStream<'static, PyResult<RecordBatch>>>>,
     closed: AtomicBool,
     close_notify: Notify,
@@ -1351,7 +1374,7 @@ impl PyRecordBatchReader {
         stream: BoxStream<'static, PyResult<RecordBatch>>,
     ) -> Self {
         Self {
-            schema,
+            schema: schema.map(OnceLock::from).unwrap_or_default(),
             stream: Mutex::new(Some(stream)),
             closed: AtomicBool::new(false),
             close_notify: Notify::new(),
@@ -1386,7 +1409,10 @@ impl PyRecordBatchReader {
     fn next_batch(&self, py: Python<'_>) -> PyResult<Option<Py<PyAny>>> {
         let batch = py.detach(|| self.next_record_batch())?;
         batch
-            .map(|batch| Ok(batch.to_pyarrow(py)?.unbind()))
+            .map(|batch| {
+                self.schema.get_or_init(|| batch.schema());
+                Ok(batch.to_pyarrow(py)?.unbind())
+            })
             .transpose()
     }
 
@@ -1402,11 +1428,40 @@ impl PyRecordBatchReader {
 
 #[pymethods]
 impl PyRecordBatchReader {
-    /// Result schema, known before the first batch for SQL streams.
+    /// Project the remaining batches in place and return this reader.
+    /// Pass a list of names like ["id", "id"] or a dict like {"city": ("profile", "city")}.
+    fn project<'py>(
+        mut slf: PyRefMut<'py, Self>,
+        columns: &Bound<'_, PyAny>,
+    ) -> PyResult<PyRefMut<'py, Self>> {
+        let columns = projection_columns(columns)?;
+        let error = |err| PyValueError::new_err(format!("Cannot project read output: {err}"));
+        let schema = slf
+            .schema
+            .get()
+            .map(|input| project_schema(input, &columns))
+            .transpose()
+            .map_err(error)?;
+        let stream = slf
+            .stream
+            .get_mut()
+            .map_err(|_| PyRuntimeError::new_err("native record batch reader lock poisoned"))?;
+        let source = stream
+            .take()
+            .ok_or_else(|| PyRuntimeError::new_err("Reader is closed"))?;
+        let mut output = schema.clone();
+        *stream = Some(Box::pin(source.and_then(move |batch| {
+            futures::future::ready(project_batch(&batch, &columns, &mut output).map_err(error))
+        })));
+        slf.schema = schema.map(OnceLock::from).unwrap_or_default();
+        Ok(slf)
+    }
+
+    /// SQL exposes the schema up front. Other readers learn it from their first batch.
     #[getter]
     fn schema(&self, py: Python<'_>) -> PyResult<Option<Py<PyAny>>> {
         self.schema
-            .as_ref()
+            .get()
             .map(|schema| Ok(schema.to_pyarrow(py)?.unbind()))
             .transpose()
     }
@@ -1504,13 +1559,108 @@ pub struct PyRowIdPlan {
     inner: paimon::table::RowIdPlan,
 }
 
-impl PyRowIdPlan {
-    fn row_ids(value: &Bound<'_, PyAny>) -> PyResult<Int64Array> {
-        crate::arrow_input::array_from_pyarrow(value)?
-            .as_any()
-            .downcast_ref::<Int64Array>()
+type RowIdPlanPickle = (Py<PyAny>, (Option<i64>, Vec<PySplit>));
+
+fn row_id_array(value: &Bound<'_, PyAny>) -> PyResult<Int64Array> {
+    crate::arrow_input::array_from_pyarrow(value)?
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .cloned()
+        .ok_or_else(|| PyTypeError::new_err("Row-ID routing requires an Int64Array"))
+}
+
+#[pyclass(name = "RowIdReadIndex", module = "pypaimon_rust", frozen)]
+pub struct PyRowIdReadIndex {
+    inner: paimon::table::RowIdReadIndex,
+}
+
+#[pymethods]
+impl PyRowIdReadIndex {
+    #[new]
+    fn new(py: Python<'_>, splits: Vec<PyRef<'_, PySplit>>) -> Self {
+        let splits = splits.iter().map(|s| s.inner.clone()).collect();
+        Self {
+            inner: py.detach(|| paimon::table::RowIdReadIndex::new(splits)),
+        }
+    }
+
+    fn __getnewargs__(&self) -> (Vec<PySplit>,) {
+        (self
+            .inner
+            .splits()
+            .iter()
             .cloned()
-            .ok_or_else(|| PyTypeError::new_err("Row-ID routing requires an Int64Array"))
+            .map(|inner| PySplit { inner })
+            .collect(),)
+    }
+
+    fn __contains__(&self, row_id: i64) -> bool {
+        self.inner.contains(row_id)
+    }
+
+    fn position_count(&self) -> Option<u64> {
+        self.inner.position_count()
+    }
+
+    fn row_ids_at(&self, positions: Vec<u64>) -> PyResult<Vec<i64>> {
+        positions
+            .into_iter()
+            .map(|i| {
+                self.inner.row_id_at(i).ok_or_else(|| {
+                    pyo3::exceptions::PyIndexError::new_err(format!(
+                        "No unique row ID at position {i}"
+                    ))
+                })
+            })
+            .collect()
+    }
+
+    /// Map a request into a returned batch, independent of split and read order.
+    /// A row may be requested repeatedly but must identify a single physical result.
+    #[staticmethod]
+    fn take_indices(
+        py: Python<'_>,
+        found: &Bound<'_, PyAny>,
+        requested: &Bound<'_, PyAny>,
+    ) -> PyResult<Py<PyAny>> {
+        let found = row_id_array(found)?;
+        let requested = row_id_array(requested)?;
+        if found.null_count() != 0 || requested.null_count() != 0 {
+            return Err(PyRuntimeError::new_err("Null row id in row selection"));
+        }
+        let indices = py.detach(|| -> PyResult<Int64Array> {
+            let mut positions = HashMap::with_capacity(found.len());
+            for (i, &id) in found.values().iter().enumerate() {
+                if positions.insert(id, i as i64).is_some() {
+                    return Err(PyRuntimeError::new_err(format!("Duplicate row id {id}")));
+                }
+            }
+            requested
+                .values()
+                .iter()
+                .map(|id| {
+                    positions.get(id).copied().ok_or_else(|| {
+                        PyRuntimeError::new_err(format!(
+                            "Row id {id} disappeared from the read result"
+                        ))
+                    })
+                })
+                .collect::<PyResult<Vec<_>>>()
+                .map(Int64Array::from)
+        })?;
+        indices.to_data().to_pyarrow(py).map(Bound::unbind)
+    }
+
+    fn select(&self, py: Python<'_>, row_ids: &Bound<'_, PyAny>) -> PyResult<Vec<PySplit>> {
+        let ids = row_id_array(row_ids)?;
+        if ids.null_count() != 0 {
+            return Err(PyValueError::new_err("Row IDs cannot contain nulls"));
+        }
+        Ok(py
+            .detach(|| self.inner.select(ids.values()))
+            .into_iter()
+            .map(|inner| PySplit { inner })
+            .collect())
     }
 }
 
@@ -1525,6 +1675,30 @@ impl PyRowIdPlan {
 
     fn snapshot_id(&self) -> Option<i64> {
         self.inner.snapshot_id()
+    }
+
+    fn __len__(&self) -> usize {
+        self.inner.groups().len()
+    }
+
+    fn bucket_count(&self) -> usize {
+        self.inner.bucket_count()
+    }
+
+    // Transport the source splits once. Rebuild routing from the captured
+    // metadata, without a catalog lookup or a second copy of every group.
+    fn __reduce__(slf: &Bound<'_, Self>) -> PyResult<RowIdPlanPickle> {
+        let plan = slf.borrow().plan();
+        Ok((
+            slf.get_type().getattr("_restore")?.unbind(),
+            (plan.snapshot_id(), plan.splits()),
+        ))
+    }
+
+    #[staticmethod]
+    #[pyo3(signature = (snapshot_id, splits))]
+    fn _restore(snapshot_id: Option<i64>, splits: &Bound<'_, PyAny>) -> PyResult<Self> {
+        Self::new(&PyPlan::new(snapshot_id, splits)?)
     }
 
     fn groups(&self) -> Vec<(i64, i64, PySplit)> {
@@ -1549,7 +1723,7 @@ impl PyRowIdPlan {
 
     /// Return the owning file group's first row ID in input order.
     fn route(&self, py: Python<'_>, row_ids: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
-        let row_ids = Self::row_ids(row_ids)?;
+        let row_ids = row_id_array(row_ids)?;
         let groups = py
             .detach(|| self.inner.route(&row_ids))
             .map_err(to_py_err)?;
@@ -1558,7 +1732,7 @@ impl PyRowIdPlan {
 
     /// Return one routing ID per captured partition/bucket, preserving order.
     fn route_by_bucket(&self, py: Python<'_>, row_ids: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
-        let row_ids = Self::row_ids(row_ids)?;
+        let row_ids = row_id_array(row_ids)?;
         let groups = py
             .detach(|| self.inner.route_by_bucket(&row_ids))
             .map_err(to_py_err)?;
@@ -1567,7 +1741,7 @@ impl PyRowIdPlan {
 
     /// Select rows for reading while retaining complete groups and their grants.
     fn select(&self, py: Python<'_>, row_ids: &Bound<'_, PyAny>) -> PyResult<PyPlan> {
-        let row_ids = Self::row_ids(row_ids)?;
+        let row_ids = row_id_array(row_ids)?;
         py.detach(|| self.inner.select(&row_ids))
             .map(Into::into)
             .map_err(to_py_err)
@@ -1610,6 +1784,15 @@ type SplitDeletion = (String, i64, i64, Option<i64>);
 pub struct PyTableQueryAuthResult {
     filter: Option<Vec<String>>,
     column_masking: Option<std::collections::HashMap<String, String>>,
+}
+
+impl From<paimon::api::AuthTableQueryResponse> for PyTableQueryAuthResult {
+    fn from(response: paimon::api::AuthTableQueryResponse) -> Self {
+        Self {
+            filter: response.filter,
+            column_masking: response.column_masking,
+        }
+    }
 }
 
 #[pymethods]
@@ -1657,10 +1840,8 @@ impl PySplit {
     fn auth_result(&self) -> PyResult<Option<PyTableQueryAuthResult>> {
         Ok(paimon::table::internal::split_authorization(&self.inner)
             .map_err(to_py_err)?
-            .map(|response| PyTableQueryAuthResult {
-                filter: response.filter.clone(),
-                column_masking: response.column_masking.clone(),
-            }))
+            .cloned()
+            .map(Into::into))
     }
 
     /// Physical data files in split order, with external paths resolved.
@@ -1696,6 +1877,11 @@ impl PySplit {
     /// the sum of physical data-file row counts.
     fn row_count(&self) -> i64 {
         self.inner.row_count()
+    }
+
+    /// Logical row count when Core can determine it without reading the split.
+    fn merged_row_count(&self) -> Option<i64> {
+        self.inner.merged_row_count()
     }
 
     /// Whether the split must be read as physical change events.

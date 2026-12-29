@@ -625,6 +625,58 @@ Like ordinary BLOB reads, `paimon.blob-as-descriptor = true` makes resolved Blob
 View columns return serialized BLOB descriptors instead of loading the BLOB
 bytes.
 
+### Selecting keys from a shared-shredding MAP
+
+For a top-level `MAP(STRING, T)` column with shared shredding, `SQLContext`
+can push literal key lookups in the SELECT list into the Paimon scan.
+This also works inside scalar expressions such as arithmetic, `CAST`,
+`COALESCE`, and `CASE`. The rule searches for nested lookups in projected
+values and skips expressions computed solely for aggregation, sorting, or
+window functions.
+
+```sql
+CREATE TABLE paimon.my_db.events (
+    id BIGINT,
+    features MAP(STRING, BIGINT)
+) WITH (
+    'file.format' = 'parquet',
+    'fields.features.map.storage-layout' = 'shared-shredding'
+);
+
+EXPLAIN SELECT id, features['k1'] + features['k6'] AS total,
+               COALESCE(features['k1'], 0) AS k1_or_zero
+FROM paimon.my_db.events;
+```
+
+The physical plan shows `PushedMapKeys=[features=["k1", "k6"]]` on
+`PaimonTableScan`. Each MAP column has its own set of keys. The scan reads
+`k1` once for both expressions. DataFusion evaluates the expressions and
+preserves their output names and types. Keys are case-sensitive, and a dot
+in a key is literal. Missing keys, NULL values, NULL maps and empty maps
+all yield SQL `NULL` for the lookup. For example, if `k1` is missing,
+`total` is NULL and `k1_or_zero` is 0.
+
+For each shredded Parquet file, the reader keeps `__field_mapping`, the
+physical columns that can contain the requested keys, and `__overflow` when
+needed. Older files with ordinary MAPs still work. The amount of data skipped
+depends on key placement and how the reader combines byte ranges.
+
+The scan keeps the full MAP if a filter or join condition uses that column.
+This also applies when a filter refers to a projected value through
+`DISTINCT`, `UNNEST`, a window function, or a join. For example, if
+DataFusion rewrites an `IN` subquery as a semi join, the scan keeps the
+full MAP for any column that supplies a join key.
+
+Returning the whole MAP or passing it to `map_keys`, `map_extract`, or
+`element_at` also requires the original MAP, even when the same expression
+contains a literal lookup. Other MAP columns can still use key selection.
+
+Dynamic keys, NULL or empty keys, keys containing `;`, and keys starting with
+`__PAIMON_MAP_SELECTED_KEYS:` are ineligible. A configured field or default
+aggregate function also disables selection for that column. Tables with
+query authorization keep their original read schema. This optimization
+adds no predicate or statistics pushdown.
+
 ### Variant Usage
 
 `VARIANT` stores semi-structured data using the same logical value + metadata binary shape as Paimon Java. Use it for JSON-like fields whose schema may differ row by row.
@@ -4258,6 +4310,7 @@ Columns:
 | `row_range_end` | BIGINT | Last row id covered by the index file |
 | `index_field_id` | INT | Field id of the indexed column |
 | `index_field_name` | STRING | Name of the indexed column |
+| `scan_snapshot_id` | BIGINT | Snapshot id scanned to build a global index; `NULL` when unavailable or not applicable |
 
 ### $physical_files_size
 
@@ -4346,6 +4399,12 @@ Branch references are read-only in DataFusion. `INSERT`, `UPDATE`, `DELETE`,
 `MERGE INTO`, `TRUNCATE TABLE`, and `ALTER TABLE` against a branch reference are
 rejected.
 
+You can also select a branch for session reads with `SET 'paimon.branch' = 'b1'`.
+While a non-main branch is selected, `UPDATE`, `DELETE`, `INSERT OVERWRITE ... PARTITION`,
+`ALTER TABLE ... DROP PARTITION`, and `TRUNCATE TABLE` fail before changing the main
+table. Use `RESET 'paimon.branch'` to return to the default branch. These statements
+also reject a target that the catalog has pinned to a historical snapshot.
+
 ## Table Options
 
 Set via `WITH ('key' = 'value')` at table creation time, or dynamically via `SET`.
@@ -4359,6 +4418,29 @@ Set via `WITH ('key' = 'value')` at table creation time, or dynamically via `SET
 | `'bucket' = '-2'` | Postpone bucket mode (deferred assignment) |
 | `'bucket-key' = 'col'` | Explicit bucket key column |
 | `'bucket-function.type' = 'default' \| 'mod' \| 'hive'` | Function used to map fixed bucket keys to bucket ids |
+
+**Bucket key parsing compatibility.** `bucket-key` now follows Java's trimming rules
+(only `U+0000`–`U+0020` are trimmed). Older Rust builds trimmed Unicode whitespace
+instead, so values containing only ordinary `U+0020` spaces parse identically in both
+versions. If `bucket-key` contains other characters, such as non-breaking space
+(`U+00A0`) or control characters like `U+001C`, old Rust tables and the Java-aligned
+parser can bind different columns. Changing the bound column changes which buckets
+rows hash to, so equality predicates on the bucket key can miss existing rows.
+
+Do not upgrade readers and writers separately on such tables: a rolling upgrade mixes
+two bucket layouts. Before switching readers and writers:
+
+1. Check your tables' `bucket-key` options. Only values containing characters other
+   than `U+0020` that are trimmed by either Rust `str::trim` or Java `String.trim` are
+   affected.
+2. Create a new table with the same schema and options; the new parser resolves its
+   `bucket-key`.
+3. Copy every row from the old table into the new table without predicates on the
+   bucket key columns. Only predicates that reference the bucket key prune buckets,
+   so a full-table scan (or a filter on other columns only) reads every bucket. Do
+   not filter on bucket-key equality during this copy.
+4. Switch readers and writers to the new table together and check row counts before
+   dropping the old table.
 
 ### Merge Engine
 
